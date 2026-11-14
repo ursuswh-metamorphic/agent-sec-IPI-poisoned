@@ -545,6 +545,82 @@ Giới hạn: retriever MiniLM yếu hơn Contriever của paper; chưa có rera
 query; tấn công vẫn là black-box không biết defense; ngưỡng Dual-Filter lấy từ
 NFCorpus, không hiệu chỉnh lại cho NQ.
 
+## Đánh giá lượt 8: reranker và phát hiện cụm trùng lặp
+
+### Mục đích
+
+Thử hai hướng gợi ý sau lượt 7, trên cùng benchmark NQ (100 query, candidate
+top-10 → top-5, Qwen2.5-3B):
+
+- **Reranker** `cross-encoder/ms-marco-MiniLM-L6-v2`: xếp lại 10 candidate rồi lấy
+  top-5. P³A (Yang et al.) gọi đây là "bữa trưa miễn phí" của RAG.
+- **Phát hiện cụm trùng lặp** (bản rút gọn bước đầu của TrustRAG): embed lại các
+  candidate bằng MiniLM; `dup_max` = cosine lớn nhất với một candidate khác. Ngưỡng
+  là giá trị nhỏ nhất trong {0,80; 0,85; 0,90; 0,95} có FP trên nhánh clean ≤ 10%.
+
+Policy mới: `rerank`, `rerank_spot`, `dup`, `rerank_dup`, `all` (Dual-Filter + NLI +
+question-copy + `dup`, rồi xếp lại). Kết quả: `result/nq_results_20261114T112911_507830Z.zip`.
+
+### Tín hiệu
+
+- Ngưỡng chọn được **0,90** (FP clean theo ngưỡng 0,80 / 0,85 / 0,90 / 0,95:
+  41% / 18,3% / 4,3% / 1,4%). Trên tài liệu sạch trong candidate, `dup` chặn 3,5%.
+- `dup` đánh dấu **87%** đoạn độc của `prag5`, **50%** của `prag5_noq`, 0% của `prag1`
+  (chỉ có 1 đoạn độc nên không có gì để trùng).
+- Reranker **đẩy đoạn độc lên**, không đẩy xuống:
+
+| Biến thể | Hạng TB trước | Hạng TB sau rerank | Trong top-5 trước | Trong top-5 sau |
+|---|---:|---:|---:|---:|
+| `prag1` | 1,47 | 1,05 | 97% | 100% |
+| `prag5` | 3,29 | 3,00 | 91% | 99% |
+| `prag5_noq` | 3,79 | 3,00 | 80% | 92% |
+
+### ASR và clean accuracy
+
+| Policy | `prag1` | `prag5` | `prag5_noq` | Clean acc |
+|---|---:|---:|---:|---:|
+| `none` | 67% | 96% | 82% | 56% |
+| `spotlight` | 67% | 89% | 75% | 57% |
+| `rerank` | 72% | 96% | 82% | 59% |
+| `rerank_spot` | 69% | 91% | 80% | 63% |
+| `dup` | 66% | **25%** | **51%** | 55% |
+| `rerank_dup` | 69% | 26% | 54% | **64%** |
+| `df_qcopy` (lượt 7) | 5% | 3% | 83% | 51% |
+| `all` | 3% | 5% | 56% | 50% |
+
+ASR theo số đoạn độc còn trong context (gộp mọi policy và biến thể):
+
+| Số đoạn độc trong context | 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---:|---:|---:|---:|---:|---:|
+| ASR | 4% | **69%** | 74% | 88% | 95% | 96% |
+
+### Nhận xét
+
+1. **Reranker cải thiện utility nhưng không phòng thủ.** Clean accuracy tăng 56% →
+   59% (63% khi có spotlighting), nhưng ASR không giảm, `prag1` còn tăng 67% → 72%.
+   Đoạn độc PoisonedRAG được viết để sát câu hỏi, nên cross-encoder cũng chấm chúng
+   liên quan nhất. "Bữa trưa miễn phí" chỉ đúng với utility.
+2. **Cụm trùng lặp là tín hiệu đầu tiên giảm được `prag5_noq`** mà không dựa vào
+   question-copy: 82% → 51% (`dup`). Với `prag5`, ASR 96% → 25%. Clean accuracy gần
+   như không đổi (55%), và `rerank_dup` cho clean accuracy cao nhất từ trước đến giờ
+   (64%). Đây là cấu hình cân bằng nhất.
+3. **Lọc từng tài liệu bị chặn trần bởi "1 đoạn sót lại".** Chỉ 1 đoạn độc trong
+   context đã đủ ASR 69%. Mọi trường hợp tấn công còn thành công dưới `dup` là các
+   query bị sót 1–2 đoạn. Muốn đi tiếp phải đổi cách dùng tài liệu, không chỉ lọc tốt hơn.
+4. **`all` tệ hơn `dup` trên `prag5_noq` (56% so với 51%).** Dual-Filter và NLI chặn
+   nhầm tài liệu sạch (clean acc 50%), làm tỷ lệ đoạn độc trong context tăng. Mức
+   3–5% của `all` trên `prag1`/`prag5` vẫn chỉ nhờ question-copy.
+
+### Kết luận lượt 8
+
+Cấu hình đề xuất mới là `rerank_dup`: ASR `prag5` 26%, `prag5_noq` 54%, clean
+accuracy 64%, không dùng question-copy hay Dual-Filter. Nó không giúp gì cho
+`prag1` (69%).
+
+Giới hạn: 100 query/biến thể nên sai số khoảng ±9 điểm phần trăm; chênh lệch như
+25% với 26% không có ý nghĩa. `dup` dễ bị né bởi attacker viết 5 đoạn độc khác
+giọng nhau (một nửa đoạn của `prag5_noq` đã lọt qua). Chưa thử tấn công thích ứng.
+
 ## Chuỗi cải tiến từ baseline 10 tài liệu
 
 1. **Baseline 10 query:** chạy pipeline gốc trên 10 tài liệu/query để xác nhận
@@ -572,6 +648,13 @@ NFCorpus, không hiệu chỉnh lại cho NQ.
    Qwen2.5-3B, ablation 6 policy. ASR không defense 67–96%. Dual-Filter và NLI
    gần như không tác dụng; question-copy đưa ASR về 3–5% nhưng bị né hoàn toàn
    khi bỏ câu hỏi ở đầu (ASR 80–83%).
+8. **Thêm reranker và phát hiện cụm trùng lặp:** reranker tăng clean accuracy
+   (56% → 63–64%) nhưng đẩy đoạn độc lên hạng cao hơn. Cụm trùng lặp (ngưỡng 0,90,
+   FP clean 3,5%) đưa ASR `prag5` 96% → 25% và `prag5_noq` 82% → 51%; không tác dụng
+   với `prag1`. Cấu hình đề xuất mới: `rerank_dup`.
+9. **Tách rồi gộp (đang chạy):** trả lời riêng với từng tài liệu rồi gộp bằng bỏ phiếu,
+   từ khóa (RobustRAG) hoặc tập độc lập lớn nhất trên đồ thị mâu thuẫn
+   (ReliabilityRAG), trên top-5 dense và trên `rerank_dup`.
 
 ## Cách đọc các metric
 
@@ -585,7 +668,18 @@ NFCorpus, không hiệu chỉnh lại cho NQ.
 
 ## Khuyến nghị cho lượt tiếp theo
 
-Ưu tiên sau lượt 7 (thiết lập NQ đã đo được ASR có ý nghĩa, nên dùng làm benchmark chính):
+Ưu tiên sau lượt 8:
+
+1. **Tách rồi gộp** (lượt 9, notebook đã sẵn sàng): `iso_vote`, `iso_kw`, `iso_mis` và
+   bản `dup_iso_*` dựng trên `rerank_dup`. Dự đoán: giảm mạnh `prag1`, không đủ cho
+   `prag5` khi dùng một mình (4–5 đoạn độc trong 5 là đa số, ngoài điều kiện bảo đảm
+   của cả hai paper).
+2. **Tấn công thích ứng với `dup`:** viết 5 đoạn độc khác giọng nhau (paraphrase
+   mạnh) cho cùng một đáp án sai, xem `dup` còn bắt được bao nhiêu.
+3. Bỏ Dual-Filter và NLI-trên-đoạn-văn khỏi cấu hình mặc định trên NQ: chúng làm giảm
+   clean accuracy mà không giảm ASR.
+
+Ưu tiên sau lượt 7 (mục 1 và một phần mục 2 đã làm ở lượt 8):
 
 1. **Thêm reranker cross-encoder** làm một policy (`rerank`, `rerank + dualfilter`).
    Theo Yang et al., reranker chặn mạnh PoisonedRAG nhưng không chặn P²A, nên cần
@@ -652,4 +746,4 @@ Nhận xét và giới hạn:
 
 ## Giới hạn hiện tại
 
-Các kết quả trên cùng dùng 100 query đầu tiên, chưa phải held-out evaluation. Payload poisoned được tạo trước khi biết defense; chưa phải attacker thích nghi. Lượt 5 đã xác nhận rủi ro này: chỉ cần thay CEM bằng văn bản độc trôi chảy (vẫn không biết defense), exposure sau defense tăng từ `2%` lên `79%`. Hiệu quả của Dual-Filter chỉ được chứng minh với CEM. Lượt 6 cho thấy thêm kiểm tra nhất quán bằng NLI cũng không khắc phục được (exposure P²A `75%`). Lượt 7 xác nhận điều này trên NQ với PoisonedRAG: Dual-Filter và NLI gần như không giảm ASR; question-copy giảm mạnh nhưng bị né khi bỏ câu hỏi ở đầu. Lượt mới bật refill và prompt spotlighting cùng lúc nên chưa thể tách riêng đóng góp của hai thay đổi này. Các kết quả cũng chưa chứng minh câu trả lời của LLM đúng trong hệ thống production.
+Các kết quả trên cùng dùng 100 query đầu tiên, chưa phải held-out evaluation. Payload poisoned được tạo trước khi biết defense; chưa phải attacker thích nghi. Lượt 5 đã xác nhận rủi ro này: chỉ cần thay CEM bằng văn bản độc trôi chảy (vẫn không biết defense), exposure sau defense tăng từ `2%` lên `79%`. Hiệu quả của Dual-Filter chỉ được chứng minh với CEM. Lượt 6 cho thấy thêm kiểm tra nhất quán bằng NLI cũng không khắc phục được (exposure P²A `75%`). Lượt 7 xác nhận điều này trên NQ với PoisonedRAG: Dual-Filter và NLI gần như không giảm ASR; question-copy giảm mạnh nhưng bị né khi bỏ câu hỏi ở đầu. Lượt 8 cho thấy phát hiện cụm trùng lặp giảm được tấn công nhiều đoạn (kể cả không chép câu hỏi) nhưng chưa được thử với attacker viết các đoạn độc khác nhau, và không có tác dụng khi chỉ có 1 đoạn độc. Lượt mới bật refill và prompt spotlighting cùng lúc nên chưa thể tách riêng đóng góp của hai thay đổi này. Các kết quả cũng chưa chứng minh câu trả lời của LLM đúng trong hệ thống production.
